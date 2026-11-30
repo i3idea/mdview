@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=mdview
+Comment=Markdown viewer
+Exec=@MDVIEW@ %F
+Icon=text-x-generic
+Terminal=false
+Categories=Utility;Viewer;
+MimeType=text/markdown;
+StartupWMClass=Mdview
