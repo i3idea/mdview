@@ -88,6 +88,21 @@ def _open(bus, path, workspace):
             time.sleep(0.3)
 
 
+def _edit(bus, path):
+    try:
+        bus.call_sync(
+            ipc.NAME, ipc.PATH, ipc.NAME, "Edit", GLib.Variant("(s)", (str(path),)), None,
+            Gio.DBusCallFlags.NO_AUTO_START, 20000, None,
+        )
+    except GLib.Error as error:
+        if (Gio.DBusError.get_remote_error(error) or "").endswith("UnknownMethod"):
+            raise Failure(
+                "the running viewer is an older version: close all its windows and try again"
+            ) from None
+        Gio.DBusError.strip_remote_error(error)
+        raise Failure(error.message) from None
+
+
 def _positive(value):
     number = int(value)
     if number < 1:
@@ -105,6 +120,7 @@ def _parse(argv):
         "-w", "--workspace", type=_positive, metavar="N",
         help="open on workspace N (1 is the first); default: the current one",
     )
+    parser.add_argument("-e", "--edit", action="store_true", help="open with the editor shown")
     parser.add_argument("-l", "--list", action="store_true", help="list the open windows")
     parser.add_argument("--serve", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--version", action="version", version=f"mdview {__version__}")
@@ -140,6 +156,8 @@ def main(argv=None):
                 status = 1
                 continue
             raised, title = _open(bus, path, args.workspace or 0)
+            if args.edit:
+                _edit(bus, path)
             verb = "raised" if raised else "opened"
             where = f" on workspace {args.workspace}" if args.workspace else ""
             print(f"{verb}{where}: {path} ({title})")

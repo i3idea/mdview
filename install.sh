@@ -9,6 +9,7 @@ apps="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 import gi, markdown_it, pygments, Xlib
 gi.require_version("Gtk", "3.0")
 gi.require_version("WebKit2", "4.1")
+gi.require_version("GtkSource", "4")
 PY
 
 mkdir -p "$bin" "$apps"

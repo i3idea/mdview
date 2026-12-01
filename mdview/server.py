@@ -23,19 +23,12 @@ except (ValueError, ImportError):
     GdkX11 = None
 
 from . import ipc  # noqa: E402
+from .document import Conflict, Document  # noqa: E402
+from .editor import Editor  # noqa: E402
 from .page import page  # noqa: E402
 from .render import render, window_title  # noqa: E402
 
 MARKDOWN_SUFFIXES = {".md", ".markdown", ".mdown", ".mkd", ".mdwn"}
-
-
-def read_document(path):
-    """Return (rendered, error message)."""
-    try:
-        text = path.read_text(encoding="utf-8-sig", errors="replace")
-    except OSError as error:
-        return None, f"cannot read {path.name}: {error.strerror}"
-    return render(text), None
 
 
 def is_x11(display):
@@ -64,6 +57,10 @@ class Viewer(Gtk.Window):
         self.pending = []  # callbacks waiting for the first render
         self.loaded = False
         self.reload_source = None
+        self.preview_source = None
+        self.document = Document(path)
+        self.editor = None  # created the first time it is asked for
+        self.narrow_width = None
 
         self.set_default_size(900, 1000)
         self.set_icon_name("text-x-generic")
@@ -86,14 +83,28 @@ class Viewer(Gtk.Window):
         self.search_bar.add(self.search)
         self.search_bar.connect_entry(self.search)
 
+        self.notice_label = Gtk.Label(xalign=0, wrap=True)
+        self.notice = Gtk.InfoBar(message_type=Gtk.MessageType.WARNING)
+        self.notice.get_content_area().add(self.notice_label)
+        self.load_button = self.notice.add_button("Load the file from disk", Gtk.ResponseType.REJECT)
+        self.notice.add_button("Dismiss", Gtk.ResponseType.CLOSE)
+        self.notice.connect("response", self.on_notice_response)
+
+        self.paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
+        self.paned.pack2(self.web, True, False)
+
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        box.pack_start(self.notice, False, False, 0)
         box.pack_start(self.search_bar, False, False, 0)
-        box.pack_start(self.web, True, True, 0)
+        box.pack_start(self.paned, True, True, 0)
         self.add(box)
         box.show_all()
+        self.notice.hide()
+        self.build_header()
 
         self.connect("key-press-event", self.on_key)
         self.connect("destroy", self.on_destroy)
+        self.connect("delete-event", self.on_delete)
 
         # Watches the path, so a file replaced by rename is still followed.
         self.monitor = Gio.File.new_for_path(str(path)).monitor_file(
@@ -102,35 +113,224 @@ class Viewer(Gtk.Window):
         self.monitor.connect("changed", self.on_file_changed)
         self.load()
 
+    def build_header(self):
+        header = Gtk.HeaderBar(show_close_button=True)
+
+        def button(widget, icon, tip, side):
+            widget.add(Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.BUTTON))
+            widget.set_tooltip_text(tip)
+            side(widget)
+            return widget
+
+        self.edit_button = button(
+            Gtk.ToggleButton(), "document-edit-symbolic", "Edit (Ctrl+E)", header.pack_start
+        )
+        self.edit_button.connect("toggled", lambda b: self.show_editor(b.get_active()))
+        self.save_button = button(
+            Gtk.Button(), "document-save-symbolic", "Save (Ctrl+S)", header.pack_start
+        )
+        self.save_button.connect("clicked", lambda _: self.save())
+        self.save_button.set_sensitive(False)
+        reload_button = button(
+            Gtk.Button(), "view-refresh-symbolic", "Reload from disk (Ctrl+R)", header.pack_start
+        )
+        reload_button.connect("clicked", lambda _: self.reload())
+        header.show_all()
+        self.header = header
+        self.set_titlebar(header)
+
     # -- content
 
-    def load(self):
-        rendered, error = read_document(self.path)
-        if error:
-            body, heading = f"<p>{GLib.markup_escape_text(error)}</p>", None
-        else:
-            body, heading = rendered.body, rendered.heading
-        title = window_title(self.path.name, heading)
+    def dirty(self):
+        return self.editor is not None and self.editor.text != self.document.text
+
+    def source(self):
+        """What the preview shows: the editor, once there is one, else the file."""
+        return self.editor.text if self.editor else self.document.text
+
+    def read(self):
+        """Take the file from disk. Return an error message if that fails."""
+        try:
+            self.document.load()
+        except OSError as error:
+            return f"cannot read {self.path.name}: {error.strerror}"
+        if self.editor:
+            self.editor.set_text(self.document.text)
+            self.editor.view.set_editable(self.document.editable)
+        self.notice.hide()
+        return None
+
+    def compose(self):
+        """Render the current source and put its title on the window."""
+        rendered = render(self.source())
+        title = window_title(self.path.name, rendered.heading)
+        dirty = self.dirty()
+        if dirty:
+            title = f"● {title}"
         self.set_title(title)
+        self.header.set_title(title)
+        self.save_button.set_sensitive(dirty)
+        return title, rendered.body
+
+    def load(self, error=None, first=True):
+        """Load the page from scratch."""
+        if first:
+            error = self.read()
+        title, body = self.compose()
+        if error:
+            body = f"<p>{GLib.markup_escape_text(error)}</p>"
         self.loaded = False
         self.web.load_html(page(title, body), self.base_uri())
 
-    def refresh(self):
+    def update_preview(self):
         """Swap the content in place, which keeps the scroll position."""
-        self.reload_source = None
-        rendered, error = read_document(self.path)
-        if error:
-            return False  # deleted or being rewritten: keep what is on screen
+        self.preview_source = None
         if not self.loaded:
-            self.load()
+            self.load(first=False)
             return False
-        title = window_title(self.path.name, rendered.heading)
-        self.set_title(title)
+        title, body = self.compose()
         self.run_script(
             f"document.title = {json.dumps(title)};"
-            f"document.querySelector('main').innerHTML = {json.dumps(rendered.body)};"
+            f"document.querySelector('main').innerHTML = {json.dumps(body)};"
         )
         return False
+
+    def refresh(self):
+        """The file changed on disk."""
+        self.reload_source = None
+        if not self.document.changed_on_disk():
+            return False  # our own save, or deleted: keep what is on screen
+        if self.dirty():
+            self.warn("The file changed on disk. Your edits are not saved.", can_load=True)
+        elif not self.read():
+            self.update_preview()
+        return False
+
+    def reload(self):
+        if self.dirty() and not self.confirm(
+            "Discard your edits and reload the file?", "Discard and reload"
+        ):
+            return
+        self.load()
+
+    def warn(self, message, can_load=False):
+        self.notice_label.set_text(message)
+        self.load_button.set_visible(can_load)
+        self.notice.show()
+        self.notice.get_content_area().show_all()
+
+    def on_notice_response(self, _bar, response):
+        if response == Gtk.ResponseType.REJECT:
+            self.load()
+        else:
+            self.notice.hide()
+
+    # -- editing
+
+    def show_editor(self, visible):
+        if self.edit_button.get_active() != visible:
+            self.edit_button.set_active(visible)  # comes back here through "toggled"
+            return
+        if visible:
+            if not self.editor:
+                self.create_editor()
+            width, height = self.get_size()
+            self.narrow_width = width
+            wide = max(width, min(width * 2, self.screen_width()))
+            self.resize(wide, height)
+            self.editor.show_all()
+            self.paned.set_position(wide // 2)
+            self.editor.view.grab_focus()
+            if not self.document.editable:
+                self.warn("This file is not valid UTF-8: it is shown but cannot be edited.")
+        elif self.editor:
+            self.editor.hide()
+            if self.narrow_width:
+                self.resize(self.narrow_width, self.get_size()[1])
+            self.web.grab_focus()
+
+    def create_editor(self):
+        self.editor = Editor()
+        self.editor.set_text(self.document.text)
+        self.editor.view.set_editable(self.document.editable)
+        self.editor.buffer.connect("changed", self.on_text_changed)
+        self.editor.get_vadjustment().connect("value-changed", self.on_editor_scrolled)
+        self.paned.pack1(self.editor, True, False)
+
+    def screen_width(self):
+        display = self.get_display()
+        window = self.get_window()
+        monitor = window and display.get_monitor_at_window(window) or display.get_monitor(0)
+        return monitor.get_workarea().width
+
+    def on_text_changed(self, _buffer):
+        if self.preview_source:
+            GLib.source_remove(self.preview_source)
+        self.preview_source = GLib.timeout_add(250, self.update_preview)
+        self.save_button.set_sensitive(self.dirty())
+
+    def on_editor_scrolled(self, _adjustment):
+        fraction = self.editor.scroll_fraction()
+        self.run_script(
+            "window.scrollTo(0, (document.documentElement.scrollHeight - window.innerHeight)"
+            f" * {fraction:.4f});"
+        )
+
+    def save(self):
+        """Write the edits. Return whether nothing is left unsaved."""
+        if not self.dirty():
+            return True
+        text = self.editor.text
+        try:
+            try:
+                self.document.save(text)
+            except Conflict:
+                if not self.confirm(
+                    "The file changed on disk since you opened it.\nOverwrite it with your version?",
+                    "Overwrite",
+                ):
+                    return False
+                self.document.save(text, force=True)
+        except (OSError, ValueError) as error:
+            self.complain(f"Not saved: {getattr(error, 'strerror', None) or error}")
+            return False
+        self.notice.hide()
+        self.update_preview()
+        return True
+
+    def ask(self, message, buttons, safe):
+        """Ask a question. A stray Space or Enter chooses the safe answer."""
+        dialog = Gtk.MessageDialog(
+            transient_for=self, modal=True, message_type=Gtk.MessageType.QUESTION, text=message
+        )
+        for label, response in buttons:
+            dialog.add_button(label, response)
+        dialog.set_default_response(safe)
+        dialog.get_widget_for_response(safe).grab_focus()
+        response = dialog.run()
+        dialog.destroy()
+        return response
+
+    def confirm(self, message, action):
+        buttons = (("Cancel", Gtk.ResponseType.CANCEL), (action, Gtk.ResponseType.ACCEPT))
+        return self.ask(message, buttons, Gtk.ResponseType.CANCEL) == Gtk.ResponseType.ACCEPT
+
+    def on_delete(self, *_args):
+        """Return True to keep the window open."""
+        if not self.dirty():
+            return False
+        response = self.ask(
+            f"Save the changes to {self.path.name}?",
+            (
+                ("Close without saving", Gtk.ResponseType.REJECT),
+                ("Cancel", Gtk.ResponseType.CANCEL),
+                ("Save", Gtk.ResponseType.ACCEPT),
+            ),
+            Gtk.ResponseType.CANCEL,
+        )
+        if response == Gtk.ResponseType.ACCEPT:
+            return not self.save()
+        return response != Gtk.ResponseType.REJECT
 
     def base_uri(self):
         return Gio.File.new_for_path(str(self.path)).get_uri()
@@ -246,7 +446,11 @@ class Viewer(Gtk.Window):
         elif key in ("0", "KP_0"):
             self.web.set_zoom_level(1.0)
         elif key == "r":
-            self.load()
+            self.reload()
+        elif key == "e":
+            self.show_editor(not self.edit_button.get_active())
+        elif key == "s":
+            self.save()
         elif key == "p":
             WebKit2.PrintOperation(web_view=self.web).run_dialog(self)
         elif key == "f":
@@ -272,8 +476,9 @@ class Viewer(Gtk.Window):
 
     def on_destroy(self, _window):
         self.monitor.cancel()
-        if self.reload_source:
-            GLib.source_remove(self.reload_source)
+        for source in (self.reload_source, self.preview_source):
+            if source:
+                GLib.source_remove(source)
         self.app.forget(self)
 
 
@@ -333,13 +538,22 @@ class App:
 
     def on_method_call(self, _bus, _sender, _path, _interface, method, parameters, invocation):
         try:
-            if method == "Open":
+            if method == "Edit":
+                self.handle_edit(invocation, *parameters.unpack())
+            elif method == "Open":
                 self.handle_open(invocation, *parameters.unpack())
             else:
                 titles = [(str(p), v.get_title()) for p, v in self.viewers.items()]
                 invocation.return_value(GLib.Variant("(a(ss))", (titles,)))
         except Exception as error:  # report it to the caller, keep the other windows
             invocation.return_dbus_error(f"{ipc.NAME}.Error", str(error))
+
+    def handle_edit(self, invocation, filename):
+        viewer = self.viewers.get(Path(filename))
+        if not viewer:
+            raise ValueError(f"not open: {filename}")
+        viewer.show_editor(True)
+        invocation.return_value(None)
 
     def handle_open(self, invocation, filename, workspace):
         """workspace is one-based; 0 means the current one."""

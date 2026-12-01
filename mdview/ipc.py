@@ -14,6 +14,9 @@ INTERFACE = f"""
       <arg type="b" name="raised" direction="out"/>
       <arg type="s" name="title" direction="out"/>
     </method>
+    <method name="Edit">
+      <arg type="s" name="path" direction="in"/>
+    </method>
     <method name="List">
       <arg type="a(ss)" name="windows" direction="out"/>
     </method>

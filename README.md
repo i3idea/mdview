@@ -1,12 +1,13 @@
 # mdview
 
 A small Markdown viewer for Linux: **one window per file**, already rendered, reloaded
-when the file changes. Handy when a script, an editor or a coding agent writes reports
+when the file changes, with an editor beside the preview when you need one. Handy when a script, an editor or a coding agent writes reports
 you want to read side by side.
 
 - One resident process, one window per file. Opening a file twice raises its window.
 - The command returns as soon as the document is on screen, and says what it did.
 - Live reload that keeps your scroll position, including files replaced by rename.
+- Editor with live preview, in the same window: Markdown highlighting, undo, save.
 - Tables, task lists, highlighted code, relative images and anchors.
 - A link to another Markdown file opens it in its own window.
 - Follows the system light or dark theme.
@@ -19,7 +20,7 @@ Tested on Ubuntu 24.04 with GNOME on X11. Dependencies come from the distributio
 
 ```sh
 sudo apt install python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1 \
-    python3-markdown-it python3-pygments python3-xlib
+    gir1.2-gtksource-4 python3-markdown-it python3-pygments python3-xlib
 git clone https://github.com/i3idea/mdview.git
 cd mdview && ./install.sh
 ```
@@ -32,6 +33,7 @@ change your default applications. Keep the checkout: the link points into it.
 ```sh
 mdview report.md                  # open, or raise, on the current workspace
 mdview a.md b.md                  # two windows
+mdview --edit notes.md            # open with the editor shown
 mdview --workspace 3 report.md    # open or move it to workspace 3 (1 is the first)
 mdview --list                     # open files and window titles
 ```
@@ -44,11 +46,27 @@ the focus. On Wayland the compositor decides where windows go.
 
 | Key | Action |
 |:--|:--|
+| `Ctrl+E` | show or hide the editor |
+| `Ctrl+S` | save |
+| `Ctrl+Z`, `Ctrl+Shift+Z` | undo, redo (in the editor) |
 | `Ctrl+F` | find in the document (`Enter` next, `Esc` close) |
 | `Ctrl` `+` / `-` / `0` | zoom |
 | `Ctrl+P` | print, or save as PDF |
-| `Ctrl+R` | reload |
+| `Ctrl+R` | reload from disk |
 | `Ctrl+W`, `Ctrl+Q` | close this window |
+
+## Editing
+
+The editor opens on the left and the preview follows as you type and scroll. The title
+shows `●` while there are unsaved changes, and closing the window asks what to do.
+
+If the file changes on disk while you have unsaved changes, nothing is overwritten:
+a bar lets you load the disk version, and saving asks before replacing it. Files that
+are not valid UTF-8 are shown but cannot be edited. Line endings, byte order mark and
+permissions are preserved.
+
+Unsaved changes are lost if the session ends or the process is killed: there is no
+autosave.
 
 Set `MDVIEW_THEME=light` or `dark` to override the system theme. It is read when the
 first window opens.
